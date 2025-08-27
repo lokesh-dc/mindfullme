@@ -1,4 +1,4 @@
-from fastapi import FastAPI, APIRouter
+from fastapi import FastAPI, APIRouter, HTTPException
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -6,10 +6,9 @@ import os
 import logging
 from pathlib import Path
 from pydantic import BaseModel, Field
-from typing import List
+from typing import List, Optional
 import uuid
-from datetime import datetime
-
+from datetime import datetime, timezone, date
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -25,32 +24,132 @@ app = FastAPI()
 # Create a router with the /api prefix
 api_router = APIRouter(prefix="/api")
 
+# Helper functions for MongoDB serialization
+def prepare_for_mongo(data):
+    if isinstance(data.get('date'), date):
+        data['date'] = data['date'].isoformat()
+    if isinstance(data.get('created_at'), datetime):
+        data['created_at'] = data['created_at'].isoformat()
+    return data
 
-# Define Models
-class StatusCheck(BaseModel):
+def parse_from_mongo(item):
+    if isinstance(item.get('date'), str):
+        item['date'] = datetime.fromisoformat(item['date']).date()
+    if isinstance(item.get('created_at'), str):
+        item['created_at'] = datetime.fromisoformat(item['created_at'])
+    return item
+
+# Pydantic Models
+class JournalEntry(BaseModel):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    client_name: str
-    timestamp: datetime = Field(default_factory=datetime.utcnow)
+    title: str
+    content: str
+    mood_score: Optional[int] = None  # 1-10 scale
+    mood_emoji: Optional[str] = None
+    date: date = Field(default_factory=date.today)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
-class StatusCheckCreate(BaseModel):
-    client_name: str
+class JournalEntryCreate(BaseModel):
+    title: str
+    content: str
+    mood_score: Optional[int] = None
+    mood_emoji: Optional[str] = None
 
-# Add your routes to the router instead of directly to app
+class MoodEntry(BaseModel):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    mood_score: int  # 1-10 scale
+    mood_emoji: str
+    notes: Optional[str] = None
+    date: date = Field(default_factory=date.today)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+class MoodEntryCreate(BaseModel):
+    mood_score: int
+    mood_emoji: str
+    notes: Optional[str] = None
+
+# Journal Entry Routes
+@api_router.post("/journal", response_model=JournalEntry)
+async def create_journal_entry(entry: JournalEntryCreate):
+    journal_dict = entry.dict()
+    journal_obj = JournalEntry(**journal_dict)
+    journal_data = prepare_for_mongo(journal_obj.dict())
+    await db.journal_entries.insert_one(journal_data)
+    return journal_obj
+
+@api_router.get("/journal", response_model=List[JournalEntry])
+async def get_journal_entries():
+    entries = await db.journal_entries.find().sort("created_at", -1).to_list(100)
+    parsed_entries = [parse_from_mongo(entry) for entry in entries]
+    return [JournalEntry(**entry) for entry in parsed_entries]
+
+@api_router.get("/journal/{entry_id}", response_model=JournalEntry)
+async def get_journal_entry(entry_id: str):
+    entry = await db.journal_entries.find_one({"id": entry_id})
+    if not entry:
+        raise HTTPException(status_code=404, detail="Journal entry not found")
+    parsed_entry = parse_from_mongo(entry)
+    return JournalEntry(**parsed_entry)
+
+@api_router.put("/journal/{entry_id}", response_model=JournalEntry)
+async def update_journal_entry(entry_id: str, entry_update: JournalEntryCreate):
+    existing_entry = await db.journal_entries.find_one({"id": entry_id})
+    if not existing_entry:
+        raise HTTPException(status_code=404, detail="Journal entry not found")
+    
+    update_data = entry_update.dict()
+    update_data['created_at'] = existing_entry['created_at']
+    update_data['date'] = existing_entry['date']
+    update_data['id'] = entry_id
+    
+    journal_obj = JournalEntry(**update_data)
+    journal_data = prepare_for_mongo(journal_obj.dict())
+    
+    await db.journal_entries.update_one(
+        {"id": entry_id}, 
+        {"$set": journal_data}
+    )
+    return journal_obj
+
+@api_router.delete("/journal/{entry_id}")
+async def delete_journal_entry(entry_id: str):
+    result = await db.journal_entries.delete_one({"id": entry_id})
+    if result.deleted_count == 0:
+        raise HTTPException(status_code=404, detail="Journal entry not found")
+    return {"message": "Journal entry deleted successfully"}
+
+# Mood Entry Routes
+@api_router.post("/mood", response_model=MoodEntry)
+async def create_mood_entry(mood: MoodEntryCreate):
+    mood_dict = mood.dict()
+    mood_obj = MoodEntry(**mood_dict)
+    mood_data = prepare_for_mongo(mood_obj.dict())
+    await db.mood_entries.insert_one(mood_data)
+    return mood_obj
+
+@api_router.get("/mood", response_model=List[MoodEntry])
+async def get_mood_entries():
+    moods = await db.mood_entries.find().sort("date", -1).to_list(100)
+    parsed_moods = [parse_from_mongo(mood) for mood in moods]
+    return [MoodEntry(**mood) for mood in parsed_moods]
+
+@api_router.get("/mood/today", response_model=Optional[MoodEntry])
+async def get_today_mood():
+    today = date.today().isoformat()
+    mood = await db.mood_entries.find_one({"date": today})
+    if not mood:
+        return None
+    parsed_mood = parse_from_mongo(mood)
+    return MoodEntry(**parsed_mood)
+
+# Health check routes
 @api_router.get("/")
 async def root():
-    return {"message": "Hello World"}
+    return {"message": "Mental Health Companion API"}
 
-@api_router.post("/status", response_model=StatusCheck)
-async def create_status_check(input: StatusCheckCreate):
-    status_dict = input.dict()
-    status_obj = StatusCheck(**status_dict)
-    _ = await db.status_checks.insert_one(status_obj.dict())
-    return status_obj
-
-@api_router.get("/status", response_model=List[StatusCheck])
-async def get_status_checks():
-    status_checks = await db.status_checks.find().to_list(1000)
-    return [StatusCheck(**status_check) for status_check in status_checks]
+@api_router.get("/health")
+async def health_check():
+    return {"status": "healthy", "timestamp": datetime.now(timezone.utc)}
 
 # Include the router in the main app
 app.include_router(api_router)
