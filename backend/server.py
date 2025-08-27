@@ -8,7 +8,7 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 from typing import List, Optional
 import uuid
-from datetime import datetime, timezone, date
+from datetime import datetime, timezone, date as Date
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -26,7 +26,7 @@ api_router = APIRouter(prefix="/api")
 
 # Helper functions for MongoDB serialization
 def prepare_for_mongo(data):
-    if isinstance(data.get('date'), date):
+    if isinstance(data.get('date'), Date):
         data['date'] = data['date'].isoformat()
     if isinstance(data.get('created_at'), datetime):
         data['created_at'] = data['created_at'].isoformat()
@@ -46,7 +46,7 @@ class JournalEntry(BaseModel):
     content: str
     mood_score: Optional[int] = None  # 1-10 scale
     mood_emoji: Optional[str] = None
-    date: date = Field(default_factory=date.today)
+    date: Date = Field(default_factory=Date.today)
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 class JournalEntryCreate(BaseModel):
@@ -60,7 +60,7 @@ class MoodEntry(BaseModel):
     mood_score: int  # 1-10 scale
     mood_emoji: str
     notes: Optional[str] = None
-    date: date = Field(default_factory=date.today)
+    date: Date = Field(default_factory=Date.today)
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 class MoodEntryCreate(BaseModel):
@@ -135,7 +135,7 @@ async def get_mood_entries():
 
 @api_router.get("/mood/today", response_model=Optional[MoodEntry])
 async def get_today_mood():
-    today = date.today().isoformat()
+    today = Date.today().isoformat()
     mood = await db.mood_entries.find_one({"date": today})
     if not mood:
         return None
